@@ -13,6 +13,7 @@ const CONTENT_TYPE_MAP = {
 };
 
 const ALLOWED_EXTENSIONS = new Set(Object.keys(CONTENT_TYPE_MAP));
+const DEFAULT_COMPRESSION_ENABLED = false;
 
 const CACHE_CONFIG = {
   HTML: 3600,
@@ -128,13 +129,16 @@ export default {
 };
 
 async function handleRootRequest(request, config) {
+  const compressionDefault = DEFAULT_COMPRESSION_ENABLED ? 'on' : 'off';
   if (config.enableAuth && !authenticate(request, config.username, config.password)) {
-    return unauthorizedResponse();
+    const response = unauthorizedResponse();
+    response.headers.set('X-Tuchuang-Compression-Default', compressionDefault);
+    return response;
   }
 
   const cache = caches.default;
   const urlObj = new URL(request.url);
-  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-optional-v2`);
+  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-compression-toast-v3`);
 
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
@@ -518,7 +522,7 @@ async function handleRootRequest(request, config) {
     let originalImageURLs = [];
     let thumbnailData = [];
     let isCacheVisible = false;
-    let enableCompression = false;
+    let enableCompression = ${DEFAULT_COMPRESSION_ENABLED};
     let uploadCache = JSON.parse(localStorage.getItem('uploadCache') || '[]');
 
     function showToast(message, type, duration) {
@@ -563,6 +567,7 @@ async function handleRootRequest(request, config) {
     document.getElementById('compressionToggleBtn').addEventListener('click', function () {
       enableCompression = !enableCompression;
       refreshCompressionBtn();
+      showToast(enableCompression ? '开启压缩' : '关闭压缩', 'info');
     });
 
     async function fetchBingImages() {
@@ -1010,6 +1015,7 @@ async function handleRootRequest(request, config) {
 </body>
 </html>
   `, 'text/html;charset=UTF-8', CACHE_CONFIG.HTML);
+  response.headers.set('X-Tuchuang-Compression-Default', compressionDefault);
 
   await cache.put(cacheKey, response.clone());
   return response;
