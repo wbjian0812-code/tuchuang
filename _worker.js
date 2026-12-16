@@ -1050,7 +1050,9 @@ async function handleRootRequest(request, config) {
 
 async function handleAdminRequest(request, config) {
   if (!authenticate(request, config.username, config.password)) {
-    return unauthorizedResponse();
+    const response = unauthorizedResponse();
+    response.headers.set('X-Tuchuang-Admin-UI', 'selected-download-v1');
+    return response;
   }
   const url = new URL(request.url);
   const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
@@ -1326,6 +1328,7 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
       .gallery-download { position: absolute; z-index: 11; top: 38px; right: 10px; border-radius: 20px; padding: 4px 10px; background: #fff; color: #343849; font-size: 13px; text-decoration: none; }
       .folder-toolbar, .folder-move { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
       .batch-download-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+      .batch-download-bar select { padding: 7px 9px; border: 1px solid #b9bdd4; border-radius: 8px; background: #fff; color: #343849; }
       .batch-download-bar button:disabled { opacity: .5; cursor: default; }
       #zip-status { color: #414762; font-size: 13px; }
       .folder-toolbar { margin: 0 0 12px; }
@@ -1651,6 +1654,25 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
       return crc;
     });
 
+    function existingDownloadUrl(source) {
+      const target = new URL(window.location.origin);
+      target.pathname = source.pathname;
+      target.searchParams.set('download', '1');
+      return target;
+    }
+
+    function downloadSelectedIndividually(urls, status) {
+      for (const item of urls) {
+        const link = document.createElement('a');
+        link.href = existingDownloadUrl(new URL(item)).href;
+        link.download = '';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+      status.textContent = urls.length > 1 ? '已请求逐张下载；如浏览器询问，请允许多文件下载' : '已开始下载文件';
+    }
+
     async function writeMediaZip(urls, sink, report) {
       const entries = [], used = new Set(), encoder = new TextEncoder();
       let offset = 0;
@@ -1662,9 +1684,7 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
       for (let i = 0; i < urls.length; i++) {
         report(i + 1, urls.length);
         const source = new URL(urls[i]);
-        const target = new URL(window.location.origin);
-        target.pathname = source.pathname;
-        target.searchParams.set('download', '1');
+        const target = existingDownloadUrl(source);
         let base = source.pathname.split('/').pop() || 'image';
         try { base = decodeURIComponent(base); } catch (_) {}
         base = base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-100);
@@ -1724,6 +1744,10 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
       if (zipInProgress || !selectedKeys.size) return;
       const urls = Array.from(selectedKeys);
       const status = document.getElementById('zip-status');
+      if (document.getElementById('download-mode').value === 'individual') {
+        downloadSelectedIndividually(urls, status);
+        return;
+      }
       const name = 'tuchuang-' + new Date().toISOString().slice(0, 10) + '.zip';
       let writer;
       zipInProgress = true;
@@ -1816,7 +1840,11 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
       </div>
       <div class="batch-download-bar">
         <button id="select-all-button" type="button" class="copy-button" onclick="selectAllImages()">全选本页</button>
-        <button id="download-selected-button" type="button" class="copy-button" onclick="downloadSelected()" disabled>下载所选 · ZIP</button>
+        <select id="download-mode" aria-label="下载方式">
+          <option value="zip">ZIP 打包</option>
+          <option value="individual">逐张下载</option>
+        </select>
+        <button id="download-selected-button" type="button" class="copy-button" onclick="downloadSelected()" disabled>下载所选</button>
         <span id="zip-status" role="status" aria-live="polite"></span>
       </div>
       <div class="header-right hidden">
