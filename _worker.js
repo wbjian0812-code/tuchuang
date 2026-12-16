@@ -102,6 +102,11 @@ export default {
       const urlObj = new URL(request.url);
       const pathname = urlObj.pathname.replace(/\/+$/, '') || '/';
       const config = extractConfig(env);
+      const sharePath = /^\/share\/([a-f0-9]{32})$/.exec(pathname);
+      if (sharePath) {
+        if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('Method Not Allowed', { status: 405 });
+        return await handleSharedFolder(request, config, sharePath[1]);
+      }
 
       switch (pathname) {
         case '/':
@@ -139,7 +144,7 @@ async function handleRootRequest(request, config) {
 
   const cache = caches.default;
   const urlObj = new URL(request.url);
-  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-compression-toast-v4`);
+  const cacheKey = new Request(`${urlObj.origin}/?asset=folder-sharing-v1`);
 
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
@@ -1022,7 +1027,7 @@ async function handleRootRequest(request, config) {
         for (const folder of result.folders) {
           const option = document.createElement('option');
           option.value = String(folder.id);
-          option.textContent = folder.name;
+          option.textContent = folder.path || folder.name;
           select.appendChild(option);
         }
         document.getElementById('upload-folder-row').hidden = false;
@@ -1052,7 +1057,7 @@ async function handleAdminRequest(request, config) {
   const requestedFolder = url.searchParams.get('folder');
   const folder = requestedFolder !== null && /^\d+$/.test(requestedFolder) && Number.isSafeInteger(Number(requestedFolder)) ? Number(requestedFolder) : null;
   await ensureFolderTables(config.database);
-  return await generateAdminPage(config.database, page, folder);
+  return await generateAdminPage(config.database, page, folder, url.origin);
 }
 
 const folderSchemaReady = new WeakMap();
@@ -1062,22 +1067,40 @@ async function ensureFolderTables(database) {
     ready = database.batch([
       database.prepare('CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE)'),
       database.prepare('CREATE TABLE IF NOT EXISTS media_folders (url TEXT PRIMARY KEY REFERENCES media(url) ON DELETE CASCADE, folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE)'),
-      database.prepare('CREATE INDEX IF NOT EXISTS idx_media_folders_folder ON media_folders(folder_id)')
+      database.prepare('CREATE INDEX IF NOT EXISTS idx_media_folders_folder ON media_folders(folder_id)'),
+      database.prepare('CREATE TABLE IF NOT EXISTS folder_tree (folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE, parent_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE RESTRICT, label TEXT NOT NULL COLLATE NOCASE, UNIQUE(parent_id, label))'),
+      database.prepare('CREATE TABLE IF NOT EXISTS folder_shares (folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE, token TEXT NOT NULL UNIQUE, include_children INTEGER NOT NULL DEFAULT 0 CHECK(include_children IN (0,1)))')
     ]).catch(error => { folderSchemaReady.delete(database); throw error; });
     folderSchemaReady.set(database, ready);
   }
   await ready;
 }
 
+const MAX_FOLDER_DEPTH = 8;
+
 async function listFolders(database) {
-  const { results } = await database.prepare('SELECT id, name FROM folders ORDER BY name COLLATE NOCASE, id').all();
-  return results;
+  const { results } = await database.prepare('SELECT f.id, COALESCE(t.label, f.name) AS name, t.parent_id AS parentId FROM folders f LEFT JOIN folder_tree t ON t.folder_id = f.id ORDER BY name COLLATE NOCASE, f.id').all();
+  const byParent = new Map();
+  for (const item of results) {
+    if (!byParent.has(item.parentId)) byParent.set(item.parentId, []);
+    byParent.get(item.parentId).push(item);
+  }
+  const folders = [];
+  function visit(parentId, prefix, depth) {
+    for (const item of byParent.get(parentId) || []) {
+      const path = prefix ? prefix + ' / ' + item.name : item.name;
+      folders.push({ ...item, path, depth });
+      visit(item.id, path, depth + 1);
+    }
+  }
+  visit(null, '', 1);
+  return folders;
 }
 
 async function handleFoldersRequest(request, config) {
   if (!authenticate(request, config.username, config.password)) {
     const response = jsonResponse({ error: '请先登录' }, 403);
-    response.headers.set('X-Tuchuang-Folders', 'safe-delete-v1');
+    response.headers.set('X-Tuchuang-Folders', 'nested-share-v1');
     return response;
   }
   const db = config.database;
@@ -1095,19 +1118,57 @@ async function handleFoldersRequest(request, config) {
   await ensureFolderTables(db);
   if (data?.action === 'create') {
     const name = typeof data.name === 'string' ? data.name.trim() : '';
-    if (!name || name.length > 60) return jsonResponse({ error: '文件夹名称须为 1–60 个字符' }, 400);
-    const { meta } = await db.prepare('INSERT INTO folders(name) VALUES (?) ON CONFLICT(name) DO NOTHING').bind(name).run();
-    if (!meta.changes) return jsonResponse({ error: '同名文件夹已存在' }, 409);
-    return jsonResponse({ id: meta.last_row_id }, 201);
+    if (!name || name.length > 60 || /[\/\x00-\x1f\x7f]/.test(name)) {
+      return jsonResponse({ error: '文件夹名称须为 1–60 个字符，不能含斜杠或控制字符' }, 400);
+    }
+    const parentId = data.parentId ?? null;
+    if (parentId === null) {
+      const { meta } = await db.prepare('INSERT INTO folders(name) VALUES (?) ON CONFLICT(name) DO NOTHING').bind(name).run();
+      if (!meta.changes) return jsonResponse({ error: '同名文件夹已存在' }, 409);
+      return jsonResponse({ id: meta.last_row_id }, 201);
+    }
+    if (!Number.isSafeInteger(parentId) || parentId < 1) return jsonResponse({ error: '无效的上级文件夹' }, 400);
+    const parent = (await listFolders(db)).find(item => item.id === parentId);
+    if (!parent) return jsonResponse({ error: '上级文件夹不存在' }, 404);
+    if (parent.depth >= MAX_FOLDER_DEPTH) return jsonResponse({ error: '最多支持 ' + MAX_FOLDER_DEPTH + ' 层文件夹' }, 400);
+    // Keep the existing folder IDs and media mappings. Nested labels are unique only among siblings.
+    const key = '\u001fchild-' + crypto.randomUUID();
+    const [created] = await db.batch([
+      db.prepare('INSERT INTO folders(name) SELECT ? WHERE EXISTS (SELECT 1 FROM folders WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM folder_tree WHERE parent_id = ? AND label = ?)').bind(key, parentId, parentId, name),
+      db.prepare('INSERT INTO folder_tree(folder_id, parent_id, label) SELECT id, ?, ? FROM folders WHERE name = ?').bind(parentId, name, key)
+    ]);
+    if (!created.meta.changes) {
+      const exists = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(parentId).first();
+      return exists ? jsonResponse({ error: '这一级已有同名文件夹' }, 409) : jsonResponse({ error: '上级文件夹不存在' }, 404);
+    }
+    return jsonResponse({ id: created.meta.last_row_id }, 201);
+  }
+  if (data?.action === 'share-folder' || data?.action === 'unshare-folder') {
+    const { folderId } = data;
+    if (!Number.isSafeInteger(folderId) || folderId < 1) return jsonResponse({ error: '无效的文件夹' }, 400);
+    if (data.action === 'unshare-folder') {
+      await db.prepare('DELETE FROM folder_shares WHERE folder_id = ?').bind(folderId).run();
+      return jsonResponse({ ok: true });
+    }
+    if (typeof data.includeChildren !== 'boolean') return jsonResponse({ error: '无效的分享范围' }, 400);
+    const token = crypto.randomUUID().replaceAll('-', '');
+    await db.prepare('INSERT INTO folder_shares(folder_id, token, include_children) SELECT id, ?, ? FROM folders WHERE id = ? ON CONFLICT(folder_id) DO NOTHING')
+      .bind(token, data.includeChildren ? 1 : 0, folderId).run();
+    const shared = await db.prepare('SELECT token, include_children FROM folder_shares WHERE folder_id = ?').bind(folderId).first();
+    if (!shared) return jsonResponse({ error: '文件夹不存在' }, 404);
+    return jsonResponse({ ok: true });
   }
   if (data?.action === 'delete-folder') {
     const { folderId } = data;
     if (!Number.isSafeInteger(folderId) || folderId < 1) {
       return jsonResponse({ error: '无效的文件夹' }, 400);
     }
-    // D1 cascades to media_folders only; media rows and their links stay intact.
-    const { meta } = await db.prepare('DELETE FROM folders WHERE id = ?').bind(folderId).run();
-    if (!meta.changes) return jsonResponse({ error: '文件夹不存在，可能已经被删除' }, 404);
+    // Only delete leaf folders. D1 removes their folder mappings, not media rows.
+    const { meta } = await db.prepare('DELETE FROM folders WHERE id = ? AND NOT EXISTS (SELECT 1 FROM folder_tree WHERE parent_id = ?)').bind(folderId, folderId).run();
+    if (!meta.changes) {
+      const exists = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(folderId).first();
+      return exists ? jsonResponse({ error: '请先删除里面的子文件夹' }, 409) : jsonResponse({ error: '文件夹不存在，可能已经被删除' }, 404);
+    }
     return jsonResponse({ ok: true });
   }
   if (data?.action === 'move') {
@@ -1130,7 +1191,56 @@ async function handleFoldersRequest(request, config) {
   return jsonResponse({ error: '未知操作' }, 400);
 }
 
-async function generateAdminPage(DATABASE, page = 1, folder = null) {
+const SHARED_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg'];
+
+function sharedPageResponse(request, body, status = 200) {
+  return new Response(request.method === 'HEAD' ? null : body, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+      'CDN-Cache-Control': 'no-store',
+      'X-Robots-Tag': 'noindex, nofollow, noarchive',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; img-src 'self' https: http:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    }
+  });
+}
+
+async function handleSharedFolder(request, config, token) {
+  const db = config.database;
+  await ensureFolderTables(db);
+  const share = await db.prepare('SELECT s.folder_id AS folderId, s.include_children AS includeChildren, COALESCE(t.label, f.name) AS name FROM folder_shares s JOIN folders f ON f.id = s.folder_id LEFT JOIN folder_tree t ON t.folder_id = f.id WHERE s.token = ?').bind(token).first();
+  if (!share) return sharedPageResponse(request, '<meta charset="utf-8"><title>分享已失效</title><p>分享链接不存在或已停止分享。</p>', 404);
+
+  const url = new URL(request.url);
+  const n = Number(url.searchParams.get('page') || 1);
+  const page = Number.isSafeInteger(n) && n >= 1 && n <= 10000 ? n : 1;
+  const size = 60;
+  const conditions = SHARED_IMAGE_EXTENSIONS.map(ext => "LOWER(m.url) GLOB '*." + ext + "'").join(' OR ');
+  const sql = 'WITH RECURSIVE scope(id) AS (SELECT ? UNION ALL SELECT t.folder_id FROM folder_tree t JOIN scope ON scope.id = t.parent_id WHERE ? = 1) '
+    + 'SELECT m.url FROM scope JOIN media_folders mf ON mf.folder_id = scope.id JOIN media m ON m.url = mf.url WHERE (' + conditions + ') ORDER BY m.url DESC LIMIT ? OFFSET ?';
+  const { results } = await db.prepare(sql).bind(share.folderId, share.includeChildren, size + 1, (page - 1) * size).all();
+
+  const images = results.slice(0, size).map(({ url }) => {
+    let parsed;
+    try { parsed = new URL(url); } catch { return ''; }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    const href = escapeHtml(parsed.href);
+    return '<a class="image" href="' + href + '" target="_blank" rel="noopener noreferrer" aria-label="打开原图"><img src="' + href + '" alt="分享图片" loading="lazy" decoding="async"></a>';
+  }).join('');
+  const paging = (page > 1 ? '<a href="?page=' + (page - 1) + '">上一页</a>' : '')
+    + (results.length > size && page < 10000 ? '<a href="?page=' + (page + 1) + '">下一页</a>' : '');
+  const title = escapeHtml(share.name);
+  const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow,noarchive"><title>' + title + '</title>'
+    + '<style>body{margin:0;background:#f7f8fc;color:#202337;font-family:system-ui,sans-serif}main{max-width:1140px;margin:auto;padding:32px 20px}h1{font-size:clamp(24px,5vw,36px);overflow-wrap:anywhere}p{color:#535971}.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(145px,100%),1fr));gap:12px}.image{display:grid;place-items:center;aspect-ratio:1;background:white;border:1px solid #dde0eb;border-radius:12px;overflow:hidden}.image img{display:block;width:100%;height:100%;object-fit:contain}.image:focus-visible,nav a:focus-visible{outline:3px solid #4346a7;outline-offset:2px}nav{display:flex;gap:16px;margin-top:22px}nav a{color:#373b91;font-weight:600}</style></head>'
+    + '<body><main><h1>' + title + '</h1><p>图片分享 · 点图片打开原图</p><div class="gallery">' + (images || '<p>这里还没有图片</p>') + '</div>'
+    + (paging ? '<nav aria-label="分页">' + paging + '</nav>' : '') + '</main></body></html>';
+  return sharedPageResponse(request, html);
+}
+
+async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '') {
   const pageSize = 50;
   const filter = folder === null ? { sql: '', args: [] } :
     folder === 0 ? { sql: ' WHERE NOT EXISTS (SELECT 1 FROM media_folders mf WHERE mf.url = media.url)', args: [] } :
@@ -1141,9 +1251,13 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
   page = Math.min(page, totalPages);
   const offset = (page - 1) * pageSize;
   const { results: mediaData } = await prep('SELECT url FROM media' + filter.sql + ' ORDER BY url DESC LIMIT ? OFFSET ?', [...filter.args, pageSize, offset]).all();
-  const canDeleteFolder = folder !== null && folder > 0 && folders.some(item => item.id === folder);
-  const folderOptions = folders.map(({ id, name }) => '<option value="' + Number(id) + '"' + (folder === id ? ' selected' : '') + '>' + escapeHtml(name) + '</option>').join('');
-  const moveOptions = folders.map(({ id, name }) => '<option value="' + Number(id) + '">' + escapeHtml(name) + '</option>').join('');
+  const currentFolder = folders.find(item => item.id === folder);
+  const share = currentFolder ? await DATABASE.prepare('SELECT token, include_children FROM folder_shares WHERE folder_id = ?').bind(currentFolder.id).first() : null;
+  const shareUrl = share ? escapeHtml(new URL('/share/' + share.token, origin).href) : '';
+  const children = folder === null || currentFolder ? folders.filter(item => item.parentId === (currentFolder?.id ?? null)) : [];
+  const folderOptions = folders.map(({ id, path }) => '<option value="' + Number(id) + '"' + (folder === id ? ' selected' : '') + '>' + escapeHtml(path) + '</option>').join('');
+  const moveOptions = folders.map(({ id, path }) => '<option value="' + Number(id) + '">' + escapeHtml(path) + '</option>').join('');
+  const childLinks = children.map(({ id, name }) => '<a class="folder-shortcut" href="?folder=' + Number(id) + '">📁 ' + escapeHtml(name) + '</a>').join('');
 
   const mediaHtml = mediaData.map(({ url }) => {
     const fileExtension = getFileExtension(url);
@@ -1212,6 +1326,19 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
       .gallery-download { position: absolute; z-index: 11; top: 38px; right: 10px; border-radius: 20px; padding: 4px 10px; background: #fff; color: #343849; font-size: 13px; text-decoration: none; }
       .folder-toolbar, .folder-move { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
       .folder-toolbar { margin: 0 0 12px; }
+      .folder-path { margin: 0 0 8px; color: #414762; font-size: 14px; overflow-wrap: anywhere; }
+      .folder-path a { color: #373b91; font-weight: 600; }
+      .folder-children { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+      .folder-share { margin: 0 0 16px; padding: 9px 12px; border: 1px solid #b9bdd4; border-radius: 10px; background: #f8f9ff; color: #343849; }
+      .folder-share summary { cursor: pointer; font-weight: 600; }
+      .folder-share p { margin: 8px 0; font-size: 14px; }
+      .share-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .share-controls .share-link { flex: 1 1 240px; min-width: 0; min-height: 32px; border: 1px solid #b9bdd4; border-radius: 6px; padding: 6px 8px; }
+      .share-controls button { padding: 7px 10px; border: 1px solid #b9bdd4; border-radius: 8px; background: #fff; color: #343849; cursor: pointer; }
+      .share-controls button:disabled { opacity: .6; cursor: wait; }
+      #share-copy-status { font-size: 13px; }
+      .folder-shortcut { padding: 7px 11px; border-radius: 8px; color: #343849; background: rgba(255, 255, 255, .9); border: 1px solid #b9bdd4; text-decoration: none; overflow-wrap: anywhere; max-width: 100%; }
+      .folder-shortcut:hover { background: #ebedff; }
       .folder-toolbar select, .folder-move select { max-width: min(46vw, 240px); padding: 7px 9px; border: 1px solid #b9bdd4; border-radius: 8px; background: white; }
       .folder-toolbar button, .folder-move button { color: #343849; background: white; padding: 7px 11px; border: 1px solid #b9bdd4; border-radius: 8px; cursor: pointer; }
       .folder-toolbar .folder-delete { color: #a42222; border-color: #e7aaaa; }
@@ -1320,12 +1447,43 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
       return body;
     }
 
+    async function setFolderShare(button, enable) {
+      const folderId = Number(button.dataset.folderId);
+      if (!Number.isSafeInteger(folderId) || folderId < 1) return;
+      if (!enable && !confirm('停止分享？文件夹分享链接会失效，但已经发出去的单张图片链接不会改变。')) return;
+      button.disabled = true;
+      try {
+        await folderAction(enable
+          ? { action: 'share-folder', folderId, includeChildren: document.getElementById('share-children').checked }
+          : { action: 'unshare-folder', folderId });
+        window.location.reload();
+      } catch (error) {
+        alert(error.message);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function copyFolderShare() {
+      const input = document.getElementById('folder-share-link');
+      const status = document.getElementById('share-copy-status');
+      try {
+        await navigator.clipboard.writeText(input.value);
+        status.textContent = '链接已复制';
+      } catch (_) {
+        input.focus();
+        input.select();
+        status.textContent = '链接已选中，请手动复制';
+      }
+    }
+
     async function newFolder(button) {
-      const name = prompt('输入新文件夹名称');
+      const parentId = Number(button.dataset.parent) || null;
+      const name = prompt(parentId ? '输入子文件夹名称' : '输入新文件夹名称');
       if (!name || !name.trim()) return;
       button.disabled = true;
       try {
-        const result = await folderAction({ action: 'create', name });
+        const result = await folderAction({ action: 'create', name, parentId });
         openFolder(String(result.id));
       } catch (error) {
         alert(error.message);
@@ -1562,9 +1720,32 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
         <option value="0"${folder === 0 ? ' selected' : ''}>未分类</option>
         ${folderOptions}
       </select>
-      <button type="button" onclick="newFolder(this)">新建文件夹</button>
-      ${canDeleteFolder ? '<button type="button" class="folder-delete" onclick="deleteCurrentFolder(this)">删除文件夹</button>' : ''}
+      <button type="button" data-parent="${currentFolder?.id ?? ''}" onclick="newFolder(this)">${currentFolder ? '新建子文件夹' : '新建文件夹'}</button>
+      ${currentFolder && !children.length ? '<button type="button" class="folder-delete" onclick="deleteCurrentFolder(this)">删除文件夹</button>' : ''}
     </div>
+    ${currentFolder ? '<p class="folder-path"><a href="' + (currentFolder.parentId === null ? '?' : '?folder=' + Number(currentFolder.parentId)) + '">返回上一级</a> · ' + escapeHtml(currentFolder.path) + '</p>' : ''}
+    ${childLinks ? '<nav class="folder-children" aria-label="打开文件夹">' + childLinks + '</nav>' : ''}
+    ${currentFolder ? `
+      <details class="folder-share"${share ? ' open' : ''}>
+        <summary>分享文件夹${share ? '（已开启）' : ''}</summary>
+        <p>知道链接的人不需要登录就能查看图片。分享会随文件夹内的图片更新。</p>
+        ${share ? `
+          <p>分享范围：${share.include_children ? '包含子文件夹' : '仅当前文件夹'}</p>
+          <div class="share-controls">
+            <input id="folder-share-link" class="share-link" type="text" value="${shareUrl}" aria-label="文件夹分享链接" readonly>
+            <button type="button" onclick="copyFolderShare()">复制链接</button>
+            <a href="${shareUrl}" target="_blank" rel="noopener noreferrer">查看分享</a>
+            <button type="button" data-folder-id="${currentFolder.id}" onclick="setFolderShare(this, false)">停止分享</button>
+            <span id="share-copy-status" role="status"></span>
+          </div>
+        ` : `
+          <div class="share-controls">
+            <label><input id="share-children" type="checkbox"> 包含子文件夹的图片</label>
+            <button type="button" data-folder-id="${currentFolder.id}" onclick="setFolderShare(this, true)">生成分享链接</button>
+          </div>
+        `}
+      </details>
+    ` : ''}
     <div class="gallery">
       ${mediaData.length === 0 ? '<div class="empty-state"><i>📁</i><div>暂无媒体文件</div></div>' : mediaHtml}
     </div>
