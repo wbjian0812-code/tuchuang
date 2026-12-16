@@ -1028,7 +1028,10 @@ async function generateAdminPage(DATABASE, page = 1) {
           您的浏览器不支持视频标签。
         </video>
       ` : `
-        ${isImage ? `<img class="gallery-image lazy" data-src="${escapedUrl}" alt="Image">` : icon}
+        ${isImage ? `
+        <button class="preview-trigger" type="button" aria-label="预览图片" onclick="previewImage(event, this)"><img class="gallery-image lazy" data-src="${escapedUrl}" alt=""></button>
+        <button class="gallery-select" type="button" onclick="event.stopPropagation(); toggleImageSelection(this.closest('.media-container'))" aria-pressed="false">选择</button>
+        ` : icon}
       `}
       <div class="upload-time">上传时间: ${escapeHtml(timeText)}</div>
     </div>
@@ -1057,6 +1060,15 @@ async function generateAdminPage(DATABASE, page = 1) {
       .upload-time { position: absolute; bottom: 10px; left: 10px; right: 10px; background: rgba(255, 255, 255, 0.9); backdrop-filter: blur(4px); padding: 8px 10px; border-radius: 8px; color: #555; font-size: 12px; z-index: 10; display: none; }
       .gallery-image, .gallery-video { width: 100%; height: 100%; object-fit: contain; transition: opacity 0.4s ease; opacity: 0; }
       .gallery-image.loaded, .gallery-video.loaded { opacity: 1; }
+      .preview-trigger { display: block; position: relative; width: 100%; height: 100%; border: 0; background: transparent; padding: 0; cursor: zoom-in; }
+      .gallery-select { position: absolute; z-index: 11; top: 10px; right: 10px; border: 0; border-radius: 20px; padding: 4px 10px; background: #fff; color: #343849; cursor: pointer; }
+      .media-container.selected .gallery-select { background: #4c52bf; color: #fff; }
+      .preview-dialog { max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 12px; border: 0; border-radius: 16px; background: #171821; color: #fff; }
+      .preview-dialog::backdrop { background: rgba(0, 0, 0, 0.75); }
+      .preview-dialog form { text-align: right; margin-bottom: 8px; }
+      .preview-dialog button { cursor: pointer; }
+      .preview-dialog img { display: block; max-width: min(88vw, 1440px); max-height: 78dvh; width: auto; height: auto; object-fit: contain; }
+
       .skeleton { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: linear-gradient(90deg, #f0f0f0 25%, #e0e0e0 50%, #f0f0f0 75%); background-size: 200% 100%; animation: shimmer 1.5s infinite; border-radius: 16px; }
       @keyframes shimmer { 0% { background-position: -200% 0; } 100% { background-position: 200% 0; } }
       .skeleton.hidden { display: none; }
@@ -1097,9 +1109,30 @@ async function generateAdminPage(DATABASE, page = 1) {
     const selectedKeys = new Set();
     let isAllSelected = false;
 
+    function previewImage(event, trigger) {
+      event.stopPropagation();
+      const dialog = document.getElementById('image-preview');
+      const image = dialog.querySelector('img');
+      const source = trigger.querySelector('img').dataset.src;
+      if (!source || dialog.open) return;
+      const url = new URL(source, location.href);
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') return;
+      image.src = url.href;
+      dialog.showModal();
+    }
+
+    function syncSelectionButton(container) {
+      const button = container.querySelector('.gallery-select');
+      if (!button) return;
+      const selected = container.classList.contains('selected');
+      button.setAttribute('aria-pressed', String(selected));
+      button.textContent = selected ? '已选' : '选择';
+    }
+
     function toggleImageSelection(container) {
       const key = container.getAttribute('data-key');
       container.classList.toggle('selected');
+      syncSelectionButton(container);
       const uploadTime = container.querySelector('.upload-time');
       if (container.classList.contains('selected')) {
         selectedKeys.add(key);
@@ -1224,6 +1257,7 @@ async function generateAdminPage(DATABASE, page = 1) {
             selectedKeys.add(container.getAttribute('data-key'));
             container.querySelector('.upload-time').style.display = 'block';
           }
+          syncSelectionButton(container);
         }
         index = end;
         if (index < mediaContainers.length) {
@@ -1304,6 +1338,10 @@ async function generateAdminPage(DATABASE, page = 1) {
     </div>
     ` : ''}
     <div class="footer">到底啦</div>
+    <dialog id="image-preview" class="preview-dialog" aria-label="图片预览" onclose="this.querySelector('img').removeAttribute('src')" onclick="if (event.target === this) this.close()">
+      <form method="dialog"><button autofocus>关闭</button></form>
+      <img alt="预览图片">
+    </dialog>
     <script>
       function goToPage(pageNum) {
         const url = new URL(window.location.href);
