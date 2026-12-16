@@ -134,7 +134,7 @@ async function handleRootRequest(request, config) {
 
   const cache = caches.default;
   const urlObj = new URL(request.url);
-  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-original-v2`);
+  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-v1`);
 
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
@@ -215,6 +215,7 @@ async function handleRootRequest(request, config) {
   .icon-btn:focus-visible { outline: 2px solid #667eea; outline-offset: 2px; border-radius: 6px; }
   .icon-btn svg { width: 22px; height: 22px; display: block; }
   #viewCacheBtn { right: 15px; }
+  #compressionToggleBtn { right: 55px; }
 
   .upload-area {
     display: block;
@@ -453,6 +454,12 @@ async function handleRootRequest(request, config) {
       </svg>
     </button>
 
+    <button type="button" class="icon-btn" id="compressionToggleBtn" aria-label="切换压缩">
+      <svg id="compressIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>
+      </svg>
+    </button>
+
     <div id="upload-folder-row" hidden style="margin: 0 0 12px; text-align: left;">
       <label for="upload-folder">上传到</label>
       <select id="upload-folder" style="max-width: 75%; padding: 5px 8px; border-radius: 8px;">
@@ -476,7 +483,7 @@ async function handleRootRequest(request, config) {
         <line x1="12" y1="16" x2="12" y2="12"/>
         <line x1="12" y1="8" x2="12.01" y2="8"/>
       </svg>
-      <span>按原文件上传 · 支持多文件和 Ctrl+V 粘贴</span>
+      <span>支持多文件上传 · Ctrl+V 粘贴上传</span>
     </div>
 
     <div class="form-group" id="formatButtons" hidden>
@@ -511,6 +518,7 @@ async function handleRootRequest(request, config) {
     let originalImageURLs = [];
     let thumbnailData = [];
     let isCacheVisible = false;
+    let enableCompression = true;
     let uploadCache = JSON.parse(localStorage.getItem('uploadCache') || '[]');
 
     function showToast(message, type, duration) {
@@ -535,6 +543,26 @@ async function handleRootRequest(request, config) {
       if (duration > 0) timer = setTimeout(close, duration);
       return { close: close };
     }
+
+    const COMPRESS_PATH = '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>';
+    const EXPAND_PATH   = '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>';
+
+    function refreshCompressionBtn() {
+      const icon = document.getElementById('compressIcon');
+      const btn = document.getElementById('compressionToggleBtn');
+      if (enableCompression) {
+        icon.innerHTML = COMPRESS_PATH;
+        btn.title = '点击关闭压缩';
+      } else {
+        icon.innerHTML = EXPAND_PATH;
+        btn.title = '点击开启压缩';
+      }
+    }
+
+    document.getElementById('compressionToggleBtn').addEventListener('click', function () {
+      enableCompression = !enableCompression;
+      refreshCompressionBtn();
+    });
 
     async function fetchBingImages() {
       try {
@@ -582,7 +610,7 @@ async function handleRootRequest(request, config) {
       const hashBuffer = await crypto.subtle.digest('SHA-256', arrayBuffer);
       const hashArray = Array.from(new Uint8Array(hashBuffer));
       const hash = hashArray.map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
-      return 'original:' + hash + '-' + file.size + '-' + file.lastModified;
+      return hash + '-' + file.size + '-' + file.lastModified;
     }
 
     function getCachedData(hash) {
@@ -728,9 +756,43 @@ async function handleRootRequest(request, config) {
       }
     }
 
+    function compressImage(file, quality) {
+      quality = quality === undefined ? 0.75 : quality;
+      return new Promise(function (resolve, reject) {
+        const image = new Image();
+        image.onload = function () {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          canvas.width = image.width;
+          canvas.height = image.height;
+          ctx.drawImage(image, 0, 0, image.width, image.height);
+          canvas.toBlob(function (blob) {
+            if (!blob) return reject(new Error('压缩失败'));
+            const baseName = file.name.replace(/\\.[^.]+$/, '') || 'image';
+            resolve(new File([blob], baseName + '.jpg', { type: 'image/jpeg' }));
+          }, 'image/jpeg', quality);
+        };
+        image.onerror = function () { reject(new Error('图片解码失败')); };
+        const reader = new FileReader();
+        reader.onload = function (e) { image.src = e.target.result; };
+        reader.onerror = function () { reject(new Error('文件读取失败')); };
+        reader.readAsDataURL(file);
+      });
+    }
+
     function uploadFile(file, fileHash, folderId) {
       return (async function () {
+        const originalFile = file;
         try {
+          if (enableCompression && file.type.indexOf('image/') === 0 && file.type !== 'image/gif') {
+            const compressToast = showToast('正在压缩...', 'info', 0);
+            try {
+              file = await compressImage(file);
+            } finally {
+              compressToast.close();
+            }
+          }
+
           const formData = new FormData();
           formData.append('file', file, file.name);
           if (folderId !== '0') formData.append('folderId', folderId);
@@ -774,7 +836,7 @@ async function handleRootRequest(request, config) {
             showToast(responseData.error, 'error');
           } else {
             originalImageURLs.push(responseData.data);
-            addThumbnail(file, responseData.data);
+            addThumbnail(originalFile, responseData.data);
             updateFileLinkDisplay();
             showToast('上传成功! 点击下方按钮复制链接', 'success', 3000);
             saveToLocalCache(responseData.data, file.name, fileHash);
@@ -921,6 +983,7 @@ async function handleRootRequest(request, config) {
       });
     }
 
+    refreshCompressionBtn();
     async function loadUploadFolders() {
       try {
         const response = await fetch('/api/admin/folders', { cache: 'no-store' });
