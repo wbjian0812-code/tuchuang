@@ -139,7 +139,7 @@ async function handleRootRequest(request, config) {
 
   const cache = caches.default;
   const urlObj = new URL(request.url);
-  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-compression-toast-v4`);
+  const cacheKey = new Request(`${urlObj.origin}/?asset=nested-folders-v1`);
 
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
@@ -1022,7 +1022,7 @@ async function handleRootRequest(request, config) {
         for (const folder of result.folders) {
           const option = document.createElement('option');
           option.value = String(folder.id);
-          option.textContent = folder.name;
+          option.textContent = folder.path || folder.name;
           select.appendChild(option);
         }
         document.getElementById('upload-folder-row').hidden = false;
@@ -1062,22 +1062,39 @@ async function ensureFolderTables(database) {
     ready = database.batch([
       database.prepare('CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE)'),
       database.prepare('CREATE TABLE IF NOT EXISTS media_folders (url TEXT PRIMARY KEY REFERENCES media(url) ON DELETE CASCADE, folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE)'),
-      database.prepare('CREATE INDEX IF NOT EXISTS idx_media_folders_folder ON media_folders(folder_id)')
+      database.prepare('CREATE INDEX IF NOT EXISTS idx_media_folders_folder ON media_folders(folder_id)'),
+      database.prepare('CREATE TABLE IF NOT EXISTS folder_tree (folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE, parent_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE RESTRICT, label TEXT NOT NULL COLLATE NOCASE, UNIQUE(parent_id, label))')
     ]).catch(error => { folderSchemaReady.delete(database); throw error; });
     folderSchemaReady.set(database, ready);
   }
   await ready;
 }
 
+const MAX_FOLDER_DEPTH = 8;
+
 async function listFolders(database) {
-  const { results } = await database.prepare('SELECT id, name FROM folders ORDER BY name COLLATE NOCASE, id').all();
-  return results;
+  const { results } = await database.prepare('SELECT f.id, COALESCE(t.label, f.name) AS name, t.parent_id AS parentId FROM folders f LEFT JOIN folder_tree t ON t.folder_id = f.id ORDER BY name COLLATE NOCASE, f.id').all();
+  const byParent = new Map();
+  for (const item of results) {
+    if (!byParent.has(item.parentId)) byParent.set(item.parentId, []);
+    byParent.get(item.parentId).push(item);
+  }
+  const folders = [];
+  function visit(parentId, prefix, depth) {
+    for (const item of byParent.get(parentId) || []) {
+      const path = prefix ? prefix + ' / ' + item.name : item.name;
+      folders.push({ ...item, path, depth });
+      visit(item.id, path, depth + 1);
+    }
+  }
+  visit(null, '', 1);
+  return folders;
 }
 
 async function handleFoldersRequest(request, config) {
   if (!authenticate(request, config.username, config.password)) {
     const response = jsonResponse({ error: '请先登录' }, 403);
-    response.headers.set('X-Tuchuang-Folders', 'safe-delete-v1');
+    response.headers.set('X-Tuchuang-Folders', 'nested-v1');
     return response;
   }
   const db = config.database;
@@ -1095,19 +1112,42 @@ async function handleFoldersRequest(request, config) {
   await ensureFolderTables(db);
   if (data?.action === 'create') {
     const name = typeof data.name === 'string' ? data.name.trim() : '';
-    if (!name || name.length > 60) return jsonResponse({ error: '文件夹名称须为 1–60 个字符' }, 400);
-    const { meta } = await db.prepare('INSERT INTO folders(name) VALUES (?) ON CONFLICT(name) DO NOTHING').bind(name).run();
-    if (!meta.changes) return jsonResponse({ error: '同名文件夹已存在' }, 409);
-    return jsonResponse({ id: meta.last_row_id }, 201);
+    if (!name || name.length > 60 || /[\/\x00-\x1f\x7f]/.test(name)) {
+      return jsonResponse({ error: '文件夹名称须为 1–60 个字符，不能含斜杠或控制字符' }, 400);
+    }
+    const parentId = data.parentId ?? null;
+    if (parentId === null) {
+      const { meta } = await db.prepare('INSERT INTO folders(name) VALUES (?) ON CONFLICT(name) DO NOTHING').bind(name).run();
+      if (!meta.changes) return jsonResponse({ error: '同名文件夹已存在' }, 409);
+      return jsonResponse({ id: meta.last_row_id }, 201);
+    }
+    if (!Number.isSafeInteger(parentId) || parentId < 1) return jsonResponse({ error: '无效的上级文件夹' }, 400);
+    const parent = (await listFolders(db)).find(item => item.id === parentId);
+    if (!parent) return jsonResponse({ error: '上级文件夹不存在' }, 404);
+    if (parent.depth >= MAX_FOLDER_DEPTH) return jsonResponse({ error: '最多支持 ' + MAX_FOLDER_DEPTH + ' 层文件夹' }, 400);
+    // Keep the existing folder IDs and media mappings. Nested labels are unique only among siblings.
+    const key = '\u001fchild-' + crypto.randomUUID();
+    const [created] = await db.batch([
+      db.prepare('INSERT INTO folders(name) SELECT ? WHERE EXISTS (SELECT 1 FROM folders WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM folder_tree WHERE parent_id = ? AND label = ?)').bind(key, parentId, parentId, name),
+      db.prepare('INSERT INTO folder_tree(folder_id, parent_id, label) SELECT id, ?, ? FROM folders WHERE name = ?').bind(parentId, name, key)
+    ]);
+    if (!created.meta.changes) {
+      const exists = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(parentId).first();
+      return exists ? jsonResponse({ error: '这一级已有同名文件夹' }, 409) : jsonResponse({ error: '上级文件夹不存在' }, 404);
+    }
+    return jsonResponse({ id: created.meta.last_row_id }, 201);
   }
   if (data?.action === 'delete-folder') {
     const { folderId } = data;
     if (!Number.isSafeInteger(folderId) || folderId < 1) {
       return jsonResponse({ error: '无效的文件夹' }, 400);
     }
-    // D1 cascades to media_folders only; media rows and their links stay intact.
-    const { meta } = await db.prepare('DELETE FROM folders WHERE id = ?').bind(folderId).run();
-    if (!meta.changes) return jsonResponse({ error: '文件夹不存在，可能已经被删除' }, 404);
+    // Only delete leaf folders. D1 removes their folder mappings, not media rows.
+    const { meta } = await db.prepare('DELETE FROM folders WHERE id = ? AND NOT EXISTS (SELECT 1 FROM folder_tree WHERE parent_id = ?)').bind(folderId, folderId).run();
+    if (!meta.changes) {
+      const exists = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(folderId).first();
+      return exists ? jsonResponse({ error: '请先删除里面的子文件夹' }, 409) : jsonResponse({ error: '文件夹不存在，可能已经被删除' }, 404);
+    }
     return jsonResponse({ ok: true });
   }
   if (data?.action === 'move') {
@@ -1141,9 +1181,11 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
   page = Math.min(page, totalPages);
   const offset = (page - 1) * pageSize;
   const { results: mediaData } = await prep('SELECT url FROM media' + filter.sql + ' ORDER BY url DESC LIMIT ? OFFSET ?', [...filter.args, pageSize, offset]).all();
-  const canDeleteFolder = folder !== null && folder > 0 && folders.some(item => item.id === folder);
-  const folderOptions = folders.map(({ id, name }) => '<option value="' + Number(id) + '"' + (folder === id ? ' selected' : '') + '>' + escapeHtml(name) + '</option>').join('');
-  const moveOptions = folders.map(({ id, name }) => '<option value="' + Number(id) + '">' + escapeHtml(name) + '</option>').join('');
+  const currentFolder = folders.find(item => item.id === folder);
+  const children = folder === null || currentFolder ? folders.filter(item => item.parentId === (currentFolder?.id ?? null)) : [];
+  const folderOptions = folders.map(({ id, path }) => '<option value="' + Number(id) + '"' + (folder === id ? ' selected' : '') + '>' + escapeHtml(path) + '</option>').join('');
+  const moveOptions = folders.map(({ id, path }) => '<option value="' + Number(id) + '">' + escapeHtml(path) + '</option>').join('');
+  const childLinks = children.map(({ id, name }) => '<a class="folder-shortcut" href="?folder=' + Number(id) + '">📁 ' + escapeHtml(name) + '</a>').join('');
 
   const mediaHtml = mediaData.map(({ url }) => {
     const fileExtension = getFileExtension(url);
@@ -1212,6 +1254,11 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
       .gallery-download { position: absolute; z-index: 11; top: 38px; right: 10px; border-radius: 20px; padding: 4px 10px; background: #fff; color: #343849; font-size: 13px; text-decoration: none; }
       .folder-toolbar, .folder-move { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
       .folder-toolbar { margin: 0 0 12px; }
+      .folder-path { margin: 0 0 8px; color: #414762; font-size: 14px; overflow-wrap: anywhere; }
+      .folder-path a { color: #373b91; font-weight: 600; }
+      .folder-children { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+      .folder-shortcut { padding: 7px 11px; border-radius: 8px; color: #343849; background: rgba(255, 255, 255, .9); border: 1px solid #b9bdd4; text-decoration: none; overflow-wrap: anywhere; max-width: 100%; }
+      .folder-shortcut:hover { background: #ebedff; }
       .folder-toolbar select, .folder-move select { max-width: min(46vw, 240px); padding: 7px 9px; border: 1px solid #b9bdd4; border-radius: 8px; background: white; }
       .folder-toolbar button, .folder-move button { color: #343849; background: white; padding: 7px 11px; border: 1px solid #b9bdd4; border-radius: 8px; cursor: pointer; }
       .folder-toolbar .folder-delete { color: #a42222; border-color: #e7aaaa; }
@@ -1321,11 +1368,12 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
     }
 
     async function newFolder(button) {
-      const name = prompt('输入新文件夹名称');
+      const parentId = Number(button.dataset.parent) || null;
+      const name = prompt(parentId ? '输入子文件夹名称' : '输入新文件夹名称');
       if (!name || !name.trim()) return;
       button.disabled = true;
       try {
-        const result = await folderAction({ action: 'create', name });
+        const result = await folderAction({ action: 'create', name, parentId });
         openFolder(String(result.id));
       } catch (error) {
         alert(error.message);
@@ -1562,9 +1610,11 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
         <option value="0"${folder === 0 ? ' selected' : ''}>未分类</option>
         ${folderOptions}
       </select>
-      <button type="button" onclick="newFolder(this)">新建文件夹</button>
-      ${canDeleteFolder ? '<button type="button" class="folder-delete" onclick="deleteCurrentFolder(this)">删除文件夹</button>' : ''}
+      <button type="button" data-parent="${currentFolder?.id ?? ''}" onclick="newFolder(this)">${currentFolder ? '新建子文件夹' : '新建文件夹'}</button>
+      ${currentFolder && !children.length ? '<button type="button" class="folder-delete" onclick="deleteCurrentFolder(this)">删除文件夹</button>' : ''}
     </div>
+    ${currentFolder ? '<p class="folder-path"><a href="' + (currentFolder.parentId === null ? '?' : '?folder=' + Number(currentFolder.parentId)) + '">返回上一级</a> · ' + escapeHtml(currentFolder.path) + '</p>' : ''}
+    ${childLinks ? '<nav class="folder-children" aria-label="打开文件夹">' + childLinks + '</nav>' : ''}
     <div class="gallery">
       ${mediaData.length === 0 ? '<div class="empty-state"><i>📁</i><div>暂无媒体文件</div></div>' : mediaHtml}
     </div>
