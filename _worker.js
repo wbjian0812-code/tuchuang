@@ -113,6 +113,8 @@ export default {
             : new Response('Method Not Allowed', { status: 405 });
         case '/bing-images':
           return await handleBingImagesRequest();
+        case '/api/admin/folders':
+          return await handleFoldersRequest(request, config);
         case '/delete-images':
           return await handleDeleteImagesRequest(request, config);
         default:
@@ -132,7 +134,7 @@ async function handleRootRequest(request, config) {
 
   const cache = caches.default;
   const urlObj = new URL(request.url);
-  const cacheKey = new Request(`${urlObj.origin}/`);
+  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-v1`);
 
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
@@ -458,6 +460,12 @@ async function handleRootRequest(request, config) {
       </svg>
     </button>
 
+    <div id="upload-folder-row" hidden style="margin: 0 0 12px; text-align: left;">
+      <label for="upload-folder">上传到</label>
+      <select id="upload-folder" style="max-width: 75%; padding: 5px 8px; border-radius: 8px;">
+        <option value="0">未分类</option>
+      </select>
+    </div>
     <label class="upload-area" id="uploadArea">
       <svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -772,7 +780,7 @@ async function handleRootRequest(request, config) {
       });
     }
 
-    function uploadFile(file, fileHash) {
+    function uploadFile(file, fileHash, folderId) {
       return (async function () {
         const originalFile = file;
         try {
@@ -787,6 +795,7 @@ async function handleRootRequest(request, config) {
 
           const formData = new FormData();
           formData.append('file', file, file.name);
+          if (folderId !== '0') formData.append('folderId', folderId);
 
           const progress = document.getElementById('uploadProgress');
           const progressText = document.getElementById('progressText');
@@ -846,6 +855,8 @@ async function handleRootRequest(request, config) {
 
     async function handleFiles(files) {
       if (!files || files.length === 0) return;
+      const folderRow = document.getElementById('upload-folder-row');
+      const folderId = document.getElementById('upload-folder').value;
       const queue = Array.from(files);
       const CONCURRENCY = 4;
 
@@ -853,7 +864,7 @@ async function handleRootRequest(request, config) {
         while (queue.length) {
           const file = queue.shift();
           const fileHash = await calculateFileHash(file);
-          const cachedData = getCachedData(fileHash);
+          const cachedData = folderRow.hidden ? getCachedData(fileHash) : null;
           if (cachedData) {
             if (originalImageURLs.indexOf(cachedData.url) === -1) {
               originalImageURLs.push(cachedData.url);
@@ -861,7 +872,7 @@ async function handleRootRequest(request, config) {
               showToast('已从缓存中读取: ' + cachedData.fileName, 'info');
             }
           } else {
-            await uploadFile(file, fileHash);
+            await uploadFile(file, fileHash, folderId);
           }
         }
       }
@@ -973,6 +984,23 @@ async function handleRootRequest(request, config) {
     }
 
     refreshCompressionBtn();
+    async function loadUploadFolders() {
+      try {
+        const response = await fetch('/api/admin/folders', { cache: 'no-store' });
+        if (!response.ok) return;
+        const result = await response.json();
+        const select = document.getElementById('upload-folder');
+        for (const folder of result.folders) {
+          const option = document.createElement('option');
+          option.value = String(folder.id);
+          option.textContent = folder.name;
+          select.appendChild(option);
+        }
+        document.getElementById('upload-folder-row').hidden = false;
+      } catch (_) { /* Uploads still work without a folder. */ }
+    }
+
+    loadUploadFolders();
     setBackgroundImages();
   })();
   </script>
@@ -989,16 +1017,87 @@ async function handleAdminRequest(request, config) {
     return unauthorizedResponse();
   }
   const url = new URL(request.url);
-  const page = parseInt(url.searchParams.get('page') || '1', 10);
-  return await generateAdminPage(config.database, page);
+  const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
+  const requestedFolder = url.searchParams.get('folder');
+  const folder = requestedFolder !== null && /^\d+$/.test(requestedFolder) && Number.isSafeInteger(Number(requestedFolder)) ? Number(requestedFolder) : null;
+  await ensureFolderTables(config.database);
+  return await generateAdminPage(config.database, page, folder);
 }
 
-async function generateAdminPage(DATABASE, page = 1) {
+const folderSchemaReady = new WeakMap();
+async function ensureFolderTables(database) {
+  let ready = folderSchemaReady.get(database);
+  if (!ready) {
+    ready = database.batch([
+      database.prepare('CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE)'),
+      database.prepare('CREATE TABLE IF NOT EXISTS media_folders (url TEXT PRIMARY KEY REFERENCES media(url) ON DELETE CASCADE, folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE)'),
+      database.prepare('CREATE INDEX IF NOT EXISTS idx_media_folders_folder ON media_folders(folder_id)')
+    ]).catch(error => { folderSchemaReady.delete(database); throw error; });
+    folderSchemaReady.set(database, ready);
+  }
+  await ready;
+}
+
+async function listFolders(database) {
+  const { results } = await database.prepare('SELECT id, name FROM folders ORDER BY name COLLATE NOCASE, id').all();
+  return results;
+}
+
+async function handleFoldersRequest(request, config) {
+  if (!authenticate(request, config.username, config.password)) return jsonResponse({ error: '请先登录' }, 403);
+  const db = config.database;
+  if (request.method === 'GET') {
+    await ensureFolderTables(db);
+    return jsonResponse({ folders: await listFolders(db) });
+  }
+  if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+  if (!(request.headers.get('Content-Type') || '').toLowerCase().startsWith('application/json')
+      || (request.headers.has('Origin') && request.headers.get('Origin') !== new URL(request.url).origin)) {
+    return jsonResponse({ error: '无效请求' }, 400);
+  }
+  let data;
+  try { data = await request.json(); } catch { return jsonResponse({ error: '无效请求' }, 400); }
+  await ensureFolderTables(db);
+  if (data?.action === 'create') {
+    const name = typeof data.name === 'string' ? data.name.trim() : '';
+    if (!name || name.length > 60) return jsonResponse({ error: '文件夹名称须为 1–60 个字符' }, 400);
+    const { meta } = await db.prepare('INSERT INTO folders(name) VALUES (?) ON CONFLICT(name) DO NOTHING').bind(name).run();
+    if (!meta.changes) return jsonResponse({ error: '同名文件夹已存在' }, 409);
+    return jsonResponse({ id: meta.last_row_id }, 201);
+  }
+  if (data?.action === 'move') {
+    const { folderId, urls } = data;
+    if (!Number.isSafeInteger(folderId) || folderId < 0 || !Array.isArray(urls) || urls.length < 1 || urls.length > 50
+        || urls.some(value => typeof value !== 'string' || value.length > 2048)) {
+      return jsonResponse({ error: '无效的文件或文件夹' }, 400);
+    }
+    const placeholders = urls.map(() => '?').join(',');
+    if (folderId === 0) {
+      await db.prepare('DELETE FROM media_folders WHERE url IN (' + placeholders + ')').bind(...urls).run();
+    } else {
+      const folder = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(folderId).first();
+      if (!folder) return jsonResponse({ error: '文件夹不存在' }, 404);
+      await db.prepare('INSERT INTO media_folders(url, folder_id) SELECT url, ? FROM media WHERE url IN (' + placeholders + ') ON CONFLICT(url) DO UPDATE SET folder_id = excluded.folder_id')
+        .bind(folderId, ...urls).run();
+    }
+    return jsonResponse({ ok: true });
+  }
+  return jsonResponse({ error: '未知操作' }, 400);
+}
+
+async function generateAdminPage(DATABASE, page = 1, folder = null) {
   const pageSize = 50;
+  const filter = folder === null ? { sql: '', args: [] } :
+    folder === 0 ? { sql: ' WHERE NOT EXISTS (SELECT 1 FROM media_folders mf WHERE mf.url = media.url)', args: [] } :
+    { sql: ' WHERE EXISTS (SELECT 1 FROM media_folders mf WHERE mf.url = media.url AND mf.folder_id = ?)', args: [folder] };
+  const prep = (sql, args) => args.length ? DATABASE.prepare(sql).bind(...args) : DATABASE.prepare(sql);
+  const [totalCount, folders] = await Promise.all([prep('SELECT COUNT(*) as count FROM media' + filter.sql, filter.args).first(), listFolders(DATABASE)]);
+  const totalPages = Math.max(1, Math.ceil(totalCount.count / pageSize));
+  page = Math.min(page, totalPages);
   const offset = (page - 1) * pageSize;
-  const totalCount = await DATABASE.prepare('SELECT COUNT(*) as count FROM media').first();
-  const totalPages = Math.ceil(totalCount.count / pageSize);
-  const mediaData = await fetchMediaData(DATABASE, pageSize, offset);
+  const { results: mediaData } = await prep('SELECT url FROM media' + filter.sql + ' ORDER BY url DESC LIMIT ? OFFSET ?', [...filter.args, pageSize, offset]).all();
+  const folderOptions = folders.map(({ id, name }) => '<option value="' + Number(id) + '"' + (folder === id ? ' selected' : '') + '>' + escapeHtml(name) + '</option>').join('');
+  const moveOptions = folders.map(({ id, name }) => '<option value="' + Number(id) + '">' + escapeHtml(name) + '</option>').join('');
 
   const mediaHtml = mediaData.map(({ url }) => {
     const fileExtension = getFileExtension(url);
@@ -1023,13 +1122,17 @@ async function generateAdminPage(DATABASE, page = 1) {
       <div class="skeleton"></div>
       <div class="media-type">${mediaType}</div>
       ${isVideo ? `
-        <video class="gallery-video" preload="none" controls>
+        <video class="gallery-video" preload="none" controls onclick="event.stopPropagation()">
           <source data-src="${escapedUrl}" type="video/${escapeHtml(fileExtension)}">
           您的浏览器不支持视频标签。
         </video>
       ` : `
-        ${isImage ? `<img class="gallery-image lazy" data-src="${escapedUrl}" alt="Image">` : icon}
+        ${isImage ? `
+        <button class="preview-trigger" type="button" aria-label="预览图片" onclick="previewImage(event, this)"><img class="gallery-image lazy" data-src="${escapedUrl}" alt=""></button>
+        ` : icon}
       `}
+      <button class="gallery-select" type="button" onclick="event.stopPropagation(); toggleImageSelection(this.closest('.media-container'))" aria-pressed="false">选择</button>
+      <a class="gallery-download" href="/${escapeHtml(encodeURIComponent(fileName))}?download=1" download onclick="event.stopPropagation()">下载</a>
       <div class="upload-time">上传时间: ${escapeHtml(timeText)}</div>
     </div>
     `;
@@ -1057,6 +1160,21 @@ async function generateAdminPage(DATABASE, page = 1) {
       .upload-time { position: absolute; bottom: 10px; left: 10px; right: 10px; background: rgba(255, 255, 255, 0.9); backdrop-filter: blur(4px); padding: 8px 10px; border-radius: 8px; color: #555; font-size: 12px; z-index: 10; display: none; }
       .gallery-image, .gallery-video { width: 100%; height: 100%; object-fit: contain; transition: opacity 0.4s ease; opacity: 0; }
       .gallery-image.loaded, .gallery-video.loaded { opacity: 1; }
+      .preview-trigger { display: block; position: relative; width: 100%; height: 100%; border: 0; background: transparent; padding: 0; cursor: zoom-in; }
+      .gallery-select { position: absolute; z-index: 11; top: 10px; right: 10px; border: 0; border-radius: 20px; padding: 4px 10px; background: #fff; color: #343849; cursor: pointer; }
+      .media-container.selected .gallery-select { background: #4c52bf; color: #fff; }
+      .gallery-download { position: absolute; z-index: 11; top: 38px; right: 10px; border-radius: 20px; padding: 4px 10px; background: #fff; color: #343849; font-size: 13px; text-decoration: none; }
+      .folder-toolbar, .folder-move { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+      .folder-toolbar { margin: 0 0 12px; }
+      .folder-toolbar select, .folder-move select { max-width: min(46vw, 240px); padding: 7px 9px; border: 1px solid #b9bdd4; border-radius: 8px; background: white; }
+      .folder-toolbar button, .folder-move button { color: #343849; background: white; padding: 7px 11px; border: 1px solid #b9bdd4; border-radius: 8px; cursor: pointer; }
+
+      .preview-dialog { max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 12px; border: 0; border-radius: 16px; background: #171821; color: #fff; }
+      .preview-dialog::backdrop { background: rgba(0, 0, 0, 0.75); }
+      .preview-dialog form { text-align: right; margin-bottom: 8px; }
+      .preview-dialog button { cursor: pointer; }
+      .preview-dialog img { display: block; max-width: min(88vw, 1440px); max-height: 78dvh; width: auto; height: auto; object-fit: contain; }
+
       .skeleton { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: linear-gradient(90deg, #f0f0f0 25%, #e0e0e0 50%, #f0f0f0 75%); background-size: 200% 100%; animation: shimmer 1.5s infinite; border-radius: 16px; }
       @keyframes shimmer { 0% { background-position: -200% 0; } 100% { background-position: 200% 0; } }
       .skeleton.hidden { display: none; }
@@ -1097,9 +1215,30 @@ async function generateAdminPage(DATABASE, page = 1) {
     const selectedKeys = new Set();
     let isAllSelected = false;
 
+    function previewImage(event, trigger) {
+      event.stopPropagation();
+      const dialog = document.getElementById('image-preview');
+      const image = dialog.querySelector('img');
+      const source = trigger.querySelector('img').dataset.src;
+      if (!source || dialog.open) return;
+      const url = new URL(source, location.href);
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') return;
+      image.src = url.href;
+      dialog.showModal();
+    }
+
+    function syncSelectionButton(container) {
+      const button = container.querySelector('.gallery-select');
+      if (!button) return;
+      const selected = container.classList.contains('selected');
+      button.setAttribute('aria-pressed', String(selected));
+      button.textContent = selected ? '已选' : '选择';
+    }
+
     function toggleImageSelection(container) {
       const key = container.getAttribute('data-key');
       container.classList.toggle('selected');
+      syncSelectionButton(container);
       const uploadTime = container.querySelector('.upload-time');
       if (container.classList.contains('selected')) {
         selectedKeys.add(key);
@@ -1111,6 +1250,54 @@ async function generateAdminPage(DATABASE, page = 1) {
         uploadTime.style.display = 'none';
       }
       updateDeleteButton();
+    }
+
+    function openFolder(value) {
+      const url = new URL(window.location.href);
+      if (value === 'all') url.searchParams.delete('folder');
+      else url.searchParams.set('folder', value);
+      url.searchParams.delete('page');
+      window.location.href = url.toString();
+    }
+
+    async function folderAction(data) {
+      const response = await fetch('/api/admin/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data)
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || '操作失败');
+      return body;
+    }
+
+    async function newFolder(button) {
+      const name = prompt('输入新文件夹名称');
+      if (!name || !name.trim()) return;
+      button.disabled = true;
+      try {
+        const result = await folderAction({ action: 'create', name });
+        openFolder(String(result.id));
+      } catch (error) {
+        alert(error.message);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function moveSelected(button) {
+      if (!selectedKeys.size) return;
+      const target = document.getElementById('move-folder').value;
+      if (target === '') return;
+      button.disabled = true;
+      try {
+        await folderAction({ action: 'move', folderId: Number(target), urls: Array.from(selectedKeys) });
+        window.location.reload();
+      } catch (error) {
+        alert(error.message);
+      } finally {
+        button.disabled = false;
+      }
     }
 
     function updateDeleteButton() {
@@ -1224,6 +1411,7 @@ async function generateAdminPage(DATABASE, page = 1) {
             selectedKeys.add(container.getAttribute('data-key'));
             container.querySelector('.upload-time').style.display = 'block';
           }
+          syncSelectionButton(container);
         }
         index = end;
         if (index < mediaContainers.length) {
@@ -1289,9 +1477,26 @@ async function generateAdminPage(DATABASE, page = 1) {
             <button onclick="copyFormattedLinks('markdown')">Markdown</button>
           </div>
         </div>
+        <div class="folder-move">
+          <select id="move-folder" aria-label="移动到文件夹">
+            <option value="">移动到…</option>
+            <option value="0">未分类</option>
+            ${moveOptions}
+          </select>
+          <button type="button" onclick="moveSelected(this)">移动</button>
+        </div>
         <button id="select-all-button" class="delete-button" onclick="selectAllImages()">全选</button>
         <button id="delete-button" class="delete-button" onclick="deleteSelectedImages()">删除</button>
       </div>
+    </div>
+    <div class="folder-toolbar">
+      <label for="view-folder">文件夹</label>
+      <select id="view-folder" onchange="openFolder(this.value)">
+        <option value="all"${folder === null ? ' selected' : ''}>全部文件</option>
+        <option value="0"${folder === 0 ? ' selected' : ''}>未分类</option>
+        ${folderOptions}
+      </select>
+      <button type="button" onclick="newFolder(this)">新建文件夹</button>
     </div>
     <div class="gallery">
       ${mediaData.length === 0 ? '<div class="empty-state"><i>📁</i><div>暂无媒体文件</div></div>' : mediaHtml}
@@ -1304,6 +1509,10 @@ async function generateAdminPage(DATABASE, page = 1) {
     </div>
     ` : ''}
     <div class="footer">到底啦</div>
+    <dialog id="image-preview" class="preview-dialog" aria-label="图片预览" onclose="this.querySelector('img').removeAttribute('src')" onclick="if (event.target === this) this.close()">
+      <form method="dialog"><button autofocus>关闭</button></form>
+      <img alt="预览图片">
+    </dialog>
     <script>
       function goToPage(pageNum) {
         const url = new URL(window.location.href);
@@ -1314,15 +1523,9 @@ async function generateAdminPage(DATABASE, page = 1) {
   </body>
   </html>
   `;
-  return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+  return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
 }
 
-async function fetchMediaData(DATABASE, limit = null, offset = 0) {
-  let query = 'SELECT url FROM media ORDER BY url DESC';
-  if (limit !== null) query += ` LIMIT ${limit} OFFSET ${offset}`;
-  const result = await DATABASE.prepare(query).all();
-  return result.results.map(row => ({ url: row.url }));
-}
 
 async function handleUploadRequest(request, config) {
   if (config.enableAuth && !authenticate(request, config.username, config.password)) {
@@ -1333,6 +1536,19 @@ async function handleUploadRequest(request, config) {
     const formData = await request.formData();
     const file = formData.get('file');
     if (!file || typeof file === 'string') throw new Error('缺少文件');
+
+    const rawFolder = formData.get('folderId');
+    let folderId = 0;
+    if (rawFolder !== null && rawFolder !== '' && rawFolder !== '0') {
+      if (!authenticate(request, config.username, config.password)) return jsonResponse({ error: '请先登录' }, 403);
+      if (typeof rawFolder !== 'string' || !/^\d+$/.test(rawFolder) || !Number.isSafeInteger(Number(rawFolder)) || Number(rawFolder) < 1) {
+        return jsonResponse({ error: '无效的文件夹' }, 400);
+      }
+      folderId = Number(rawFolder);
+      await ensureFolderTables(config.database);
+      const selectedFolder = await config.database.prepare('SELECT id FROM folders WHERE id = ?').bind(folderId).first();
+      if (!selectedFolder) return jsonResponse({ error: '文件夹已不存在，请刷新后重新选择' }, 404);
+    }
 
     if (file.size > config.maxSize) {
       return jsonResponse({ error: `文件大小超过${config.maxSize / (1024 * 1024)}MB限制` }, 413);
@@ -1384,15 +1600,32 @@ async function handleUploadRequest(request, config) {
     const r2Key = `${timestamp}-${crypto.randomUUID().slice(0, 8)}`;
     const imageURL = `https://${config.domain}/${r2Key}.${ext}`;
 
-    await config.database.prepare(
+    const insertMedia = config.database.prepare(
       'INSERT INTO media (url, fileId) VALUES (?, ?) ON CONFLICT(url) DO NOTHING'
-    ).bind(imageURL, fileId).run();
+    ).bind(imageURL, fileId);
+    if (folderId) {
+      await config.database.batch([
+        insertMedia,
+        config.database.prepare('INSERT INTO media_folders(url, folder_id) VALUES (?, ?)').bind(imageURL, folderId)
+      ]);
+    } else {
+      await insertMedia.run();
+    }
 
     return jsonResponse({ data: imageURL });
   } catch (error) {
     console.error('上传失败:', error);
     return jsonResponse({ error: error.message }, 500);
   }
+}
+
+function asAttachment(response, pathname) {
+  const fileName = pathname.split('/').pop().replace(/[^A-Za-z0-9_.-]/g, '_') || 'download';
+  const headers = new Headers(response.headers);
+  headers.set('Content-Disposition', 'attachment; filename="' + fileName + '"');
+  headers.set('Cache-Control', 'private, no-store');
+  headers.set('CDN-Cache-Control', 'no-store');
+  return new Response(response.body, { status: response.status, headers });
 }
 
 async function handleImageRequest(request, config) {
@@ -1402,9 +1635,10 @@ async function handleImageRequest(request, config) {
 
   const cache = caches.default;
   const cacheKey = new Request(`${url.origin}${pathname}`);
+  const download = url.searchParams.get('download') === '1';
 
   const cached = await cache.match(cacheKey);
-  if (cached) return cached;
+  if (cached) return download ? asAttachment(cached, pathname) : cached;
 
   const requestedUrl = `${url.origin}${pathname}`;
   const result = await config.database.prepare(
@@ -1466,7 +1700,7 @@ async function handleImageRequest(request, config) {
     headers
   });
   await cache.put(cacheKey, responseToCache.clone());
-  return responseToCache;
+  return download ? asAttachment(responseToCache, pathname) : responseToCache;
 }
 
 async function handleBingImagesRequest() {
