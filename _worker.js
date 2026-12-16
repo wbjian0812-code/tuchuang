@@ -1096,6 +1096,16 @@ async function handleFoldersRequest(request, config) {
     if (!meta.changes) return jsonResponse({ error: '同名文件夹已存在' }, 409);
     return jsonResponse({ id: meta.last_row_id }, 201);
   }
+  if (data?.action === 'delete-folder') {
+    const { folderId } = data;
+    if (!Number.isSafeInteger(folderId) || folderId < 1) {
+      return jsonResponse({ error: '无效的文件夹' }, 400);
+    }
+    // D1 cascades to media_folders only; media rows and their links stay intact.
+    const { meta } = await db.prepare('DELETE FROM folders WHERE id = ?').bind(folderId).run();
+    if (!meta.changes) return jsonResponse({ error: '文件夹不存在，可能已经被删除' }, 404);
+    return jsonResponse({ ok: true });
+  }
   if (data?.action === 'move') {
     const { folderId, urls } = data;
     if (!Number.isSafeInteger(folderId) || folderId < 0 || !Array.isArray(urls) || urls.length < 1 || urls.length > 50
@@ -1127,6 +1137,7 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
   page = Math.min(page, totalPages);
   const offset = (page - 1) * pageSize;
   const { results: mediaData } = await prep('SELECT url FROM media' + filter.sql + ' ORDER BY url DESC LIMIT ? OFFSET ?', [...filter.args, pageSize, offset]).all();
+  const canDeleteFolder = folder !== null && folder > 0 && folders.some(item => item.id === folder);
   const folderOptions = folders.map(({ id, name }) => '<option value="' + Number(id) + '"' + (folder === id ? ' selected' : '') + '>' + escapeHtml(name) + '</option>').join('');
   const moveOptions = folders.map(({ id, name }) => '<option value="' + Number(id) + '">' + escapeHtml(name) + '</option>').join('');
 
@@ -1199,6 +1210,9 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
       .folder-toolbar { margin: 0 0 12px; }
       .folder-toolbar select, .folder-move select { max-width: min(46vw, 240px); padding: 7px 9px; border: 1px solid #b9bdd4; border-radius: 8px; background: white; }
       .folder-toolbar button, .folder-move button { color: #343849; background: white; padding: 7px 11px; border: 1px solid #b9bdd4; border-radius: 8px; cursor: pointer; }
+      .folder-toolbar .folder-delete { color: #a42222; border-color: #e7aaaa; }
+      .folder-toolbar .folder-delete:hover { background: #fff1f1; }
+      .folder-toolbar .folder-delete:disabled { opacity: .6; cursor: wait; }
 
       .preview-dialog { max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 12px; border: 0; border-radius: 16px; background: #171821; color: #fff; }
       .preview-dialog::backdrop { background: rgba(0, 0, 0, 0.75); }
@@ -1309,6 +1323,23 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
       try {
         const result = await folderAction({ action: 'create', name });
         openFolder(String(result.id));
+      } catch (error) {
+        alert(error.message);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function deleteCurrentFolder(button) {
+      const select = document.getElementById('view-folder');
+      const folderId = Number(select.value);
+      const name = select.selectedOptions[0]?.textContent;
+      if (!name || !Number.isSafeInteger(folderId) || folderId < 1) return;
+      if (!confirm('删除文件夹「' + name + '」？里面的文件会移到「未分类」，不会删除文件或改变原链接。')) return;
+      button.disabled = true;
+      try {
+        await folderAction({ action: 'delete-folder', folderId });
+        openFolder('0');
       } catch (error) {
         alert(error.message);
       } finally {
@@ -1528,6 +1559,7 @@ async function generateAdminPage(DATABASE, page = 1, folder = null) {
         ${folderOptions}
       </select>
       <button type="button" onclick="newFolder(this)">新建文件夹</button>
+      ${canDeleteFolder ? '<button type="button" class="folder-delete" onclick="deleteCurrentFolder(this)">删除文件夹</button>' : ''}
     </div>
     <div class="gallery">
       ${mediaData.length === 0 ? '<div class="empty-state"><i>📁</i><div>暂无媒体文件</div></div>' : mediaHtml}
