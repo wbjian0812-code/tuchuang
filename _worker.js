@@ -138,7 +138,7 @@ async function handleRootRequest(request, config) {
 
   const cache = caches.default;
   const urlObj = new URL(request.url);
-  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-compression-toast-v3`);
+  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-compression-toast-v4`);
 
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
@@ -394,16 +394,30 @@ async function handleRootRequest(request, config) {
     font-size: 14px;
   }
 
-  .project-link {
-    font-size: 14px;
+  .compression-notice {
+    position: fixed;
+    top: max(20px, env(safe-area-inset-top));
+    left: 50%;
+    z-index: 10000;
+    min-width: 180px;
+    max-width: calc(100vw - 32px);
+    padding: 12px 24px;
+    border-radius: 12px;
+    background: #312e81;
+    color: #fff;
     text-align: center;
-    margin-top: 15px;
-    margin-bottom: 0;
-    color: #999;
-    line-height: 1.6;
+    font-size: 18px;
+    font-weight: 700;
+    line-height: 1.5;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.4);
+    opacity: 0;
+    transform: translate(-50%, -8px);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    pointer-events: none;
   }
-  .project-link a { color: #667eea; text-decoration: none; transition: color 0.3s ease; }
-  .project-link a:hover { color: #764ba2; text-decoration: underline; }
+  .compression-notice[data-enabled="true"] { background: #166534; }
+  .compression-notice.is-visible { opacity: 1; transform: translate(-50%, 0); }
+  @media (prefers-reduced-motion: reduce) { .compression-notice { transition: none; } }
 
   .toast-container {
     position: fixed;
@@ -507,13 +521,10 @@ async function handleRootRequest(request, config) {
     <div class="thumbnail-container" id="thumbnailContainer"></div>
     <div class="cache-content" id="cacheContent" hidden></div>
 
-    <p class="project-link">
-      项目开源于 GitHub -
-      <a href="https://github.com/0-RTT/telegraph" target="_blank" rel="noopener noreferrer">0-RTT/telegraph</a>
-    </p>
   </div>
 
   <div class="toast-container" id="toastContainer" role="status" aria-live="polite"></div>
+  <div class="compression-notice" id="compressionNotice" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <script>
   (function () {
@@ -564,10 +575,19 @@ async function handleRootRequest(request, config) {
       }
     }
 
+    let compressionNoticeTimer;
     document.getElementById('compressionToggleBtn').addEventListener('click', function () {
       enableCompression = !enableCompression;
       refreshCompressionBtn();
-      showToast(enableCompression ? '开启压缩' : '关闭压缩', 'info');
+      const notice = document.getElementById('compressionNotice');
+      clearTimeout(compressionNoticeTimer);
+      notice.dataset.enabled = String(enableCompression);
+      notice.textContent = enableCompression ? '开启压缩' : '关闭压缩';
+      notice.classList.add('is-visible');
+      compressionNoticeTimer = setTimeout(function () {
+        notice.classList.remove('is-visible');
+        notice.textContent = '';
+      }, 3500);
     });
 
     async function fetchBingImages() {
