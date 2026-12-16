@@ -13,6 +13,7 @@ const CONTENT_TYPE_MAP = {
 };
 
 const ALLOWED_EXTENSIONS = new Set(Object.keys(CONTENT_TYPE_MAP));
+const DEFAULT_COMPRESSION_ENABLED = false;
 
 const CACHE_CONFIG = {
   HTML: 3600,
@@ -128,13 +129,16 @@ export default {
 };
 
 async function handleRootRequest(request, config) {
+  const compressionDefault = DEFAULT_COMPRESSION_ENABLED ? 'on' : 'off';
   if (config.enableAuth && !authenticate(request, config.username, config.password)) {
-    return unauthorizedResponse();
+    const response = unauthorizedResponse();
+    response.headers.set('X-Tuchuang-Compression-Default', compressionDefault);
+    return response;
   }
 
   const cache = caches.default;
   const urlObj = new URL(request.url);
-  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-v1`);
+  const cacheKey = new Request(`${urlObj.origin}/?asset=folders-compression-toast-v3`);
 
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
@@ -454,7 +458,7 @@ async function handleRootRequest(request, config) {
       </svg>
     </button>
 
-    <button type="button" class="icon-btn" id="compressionToggleBtn" aria-label="切换压缩">
+    <button type="button" class="icon-btn" id="compressionToggleBtn" aria-label="切换压缩" aria-pressed="false">
       <svg id="compressIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>
       </svg>
@@ -518,7 +522,7 @@ async function handleRootRequest(request, config) {
     let originalImageURLs = [];
     let thumbnailData = [];
     let isCacheVisible = false;
-    let enableCompression = true;
+    let enableCompression = ${DEFAULT_COMPRESSION_ENABLED};
     let uploadCache = JSON.parse(localStorage.getItem('uploadCache') || '[]');
 
     function showToast(message, type, duration) {
@@ -550,6 +554,7 @@ async function handleRootRequest(request, config) {
     function refreshCompressionBtn() {
       const icon = document.getElementById('compressIcon');
       const btn = document.getElementById('compressionToggleBtn');
+      btn.setAttribute('aria-pressed', String(enableCompression));
       if (enableCompression) {
         icon.innerHTML = COMPRESS_PATH;
         btn.title = '点击关闭压缩';
@@ -562,6 +567,7 @@ async function handleRootRequest(request, config) {
     document.getElementById('compressionToggleBtn').addEventListener('click', function () {
       enableCompression = !enableCompression;
       refreshCompressionBtn();
+      showToast(enableCompression ? '开启压缩' : '关闭压缩', 'info');
     });
 
     async function fetchBingImages() {
@@ -780,11 +786,11 @@ async function handleRootRequest(request, config) {
       });
     }
 
-    function uploadFile(file, fileHash, folderId) {
+    function uploadFile(file, fileHash, folderId, compress) {
       return (async function () {
         const originalFile = file;
         try {
-          if (enableCompression && file.type.indexOf('image/') === 0 && file.type !== 'image/gif') {
+          if (compress) {
             const compressToast = showToast('正在压缩...', 'info', 0);
             try {
               file = await compressImage(file);
@@ -857,13 +863,15 @@ async function handleRootRequest(request, config) {
       if (!files || files.length === 0) return;
       const folderRow = document.getElementById('upload-folder-row');
       const folderId = document.getElementById('upload-folder').value;
+      const compressBatch = enableCompression;
       const queue = Array.from(files);
       const CONCURRENCY = 4;
 
       async function worker() {
         while (queue.length) {
           const file = queue.shift();
-          const fileHash = await calculateFileHash(file);
+          const compress = compressBatch && file.type.indexOf('image/') === 0 && file.type !== 'image/gif';
+          const fileHash = (compress ? 'compressed:' : 'original:') + await calculateFileHash(file);
           const cachedData = folderRow.hidden ? getCachedData(fileHash) : null;
           if (cachedData) {
             if (originalImageURLs.indexOf(cachedData.url) === -1) {
@@ -872,7 +880,7 @@ async function handleRootRequest(request, config) {
               showToast('已从缓存中读取: ' + cachedData.fileName, 'info');
             }
           } else {
-            await uploadFile(file, fileHash, folderId);
+            await uploadFile(file, fileHash, folderId, compress);
           }
         }
       }
@@ -1007,6 +1015,7 @@ async function handleRootRequest(request, config) {
 </body>
 </html>
   `, 'text/html;charset=UTF-8', CACHE_CONFIG.HTML);
+  response.headers.set('X-Tuchuang-Compression-Default', compressionDefault);
 
   await cache.put(cacheKey, response.clone());
   return response;
