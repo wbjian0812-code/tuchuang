@@ -1050,7 +1050,9 @@ async function handleRootRequest(request, config) {
 
 async function handleAdminRequest(request, config) {
   if (!authenticate(request, config.username, config.password)) {
-    return unauthorizedResponse();
+    const response = unauthorizedResponse();
+    response.headers.set('X-Tuchuang-Admin-UI', 'selected-download-v1');
+    return response;
   }
   const url = new URL(request.url);
   const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
@@ -1325,6 +1327,10 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
       .media-container.selected .gallery-select { background: #4c52bf; color: #fff; }
       .gallery-download { position: absolute; z-index: 11; top: 38px; right: 10px; border-radius: 20px; padding: 4px 10px; background: #fff; color: #343849; font-size: 13px; text-decoration: none; }
       .folder-toolbar, .folder-move { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+      .batch-download-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+      .batch-download-bar select { padding: 7px 9px; border: 1px solid #b9bdd4; border-radius: 8px; background: #fff; color: #343849; }
+      .batch-download-bar button:disabled { opacity: .5; cursor: default; }
+      #zip-status { color: #414762; font-size: 13px; }
       .folder-toolbar { margin: 0 0 12px; }
       .folder-path { margin: 0 0 8px; color: #414762; font-size: 14px; overflow-wrap: anywhere; }
       .folder-path a { color: #373b91; font-weight: 600; }
@@ -1389,7 +1395,7 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
     <script>
     let selectedCount = 0;
     const selectedKeys = new Set();
-    let isAllSelected = false;
+    let zipInProgress = false;
 
     function previewImage(event, trigger) {
       event.stopPropagation();
@@ -1528,6 +1534,11 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
       document.getElementById('selected-count').textContent = selectedCount;
       const headerRight = document.querySelector('.header-right');
       headerRight.classList.toggle('hidden', selectedCount === 0);
+      const pageCount = document.querySelectorAll('.media-container[data-key]').length;
+      const selectAllButton = document.getElementById('select-all-button');
+      selectAllButton.disabled = pageCount === 0;
+      selectAllButton.textContent = pageCount > 0 && selectedKeys.size === pageCount ? '取消全选' : '全选本页';
+      document.getElementById('download-selected-button').disabled = selectedKeys.size === 0 || zipInProgress;
     }
 
     async function deleteSelectedImages() {
@@ -1576,7 +1587,6 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
 
           selectedKeys.clear();
           selectedCount = 0;
-          isAllSelected = false;
           updateDeleteButton();
 
           if (containersToRemove.length === document.querySelectorAll('.media-container').length) {
@@ -1618,35 +1628,170 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
     }
 
     function selectAllImages() {
-      const mediaContainers = Array.from(document.querySelectorAll('.media-container'));
-      const batchSize = 20;
-      let index = 0;
-
-      function processBatch() {
-        const end = Math.min(index + batchSize, mediaContainers.length);
-        for (let i = index; i < end; i++) {
-          const container = mediaContainers[i];
-          if (isAllSelected) {
-            container.classList.remove('selected');
-            selectedKeys.delete(container.getAttribute('data-key'));
-            container.querySelector('.upload-time').style.display = 'none';
-          } else if (!container.classList.contains('selected')) {
-            container.classList.add('selected');
-            selectedKeys.add(container.getAttribute('data-key'));
-            container.querySelector('.upload-time').style.display = 'block';
-          }
-          syncSelectionButton(container);
-        }
-        index = end;
-        if (index < mediaContainers.length) {
-          requestAnimationFrame(processBatch);
-        } else {
-          selectedCount = isAllSelected ? 0 : selectedKeys.size;
-          isAllSelected = !isAllSelected;
-          updateDeleteButton();
-        }
+      const containers = Array.from(document.querySelectorAll('.media-container[data-key]'));
+      const select = containers.some(container => !selectedKeys.has(container.dataset.key));
+      for (const container of containers) {
+        container.classList.toggle('selected', select);
+        if (select) selectedKeys.add(container.dataset.key);
+        else selectedKeys.delete(container.dataset.key);
+        container.querySelector('.upload-time').style.display = select ? 'block' : 'none';
+        syncSelectionButton(container);
       }
-      requestAnimationFrame(processBatch);
+      selectedCount = selectedKeys.size;
+      updateDeleteButton();
+    }
+
+    function zipHeader(size) {
+      const bytes = new Uint8Array(size);
+      const view = new DataView(bytes.buffer);
+      return { bytes, u16: (offset, value) => view.setUint16(offset, value, true),
+        u32: (offset, value) => view.setUint32(offset, value, true) };
+    }
+
+    const zipCrcTable = Uint32Array.from({ length: 256 }, (_, i) => {
+      let crc = i;
+      for (let j = 0; j < 8; j++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+      return crc;
+    });
+
+    function existingDownloadUrl(source) {
+      const target = new URL(window.location.origin);
+      target.pathname = source.pathname;
+      target.searchParams.set('download', '1');
+      return target;
+    }
+
+    function downloadSelectedIndividually(urls, status) {
+      for (const item of urls) {
+        const link = document.createElement('a');
+        link.href = existingDownloadUrl(new URL(item)).href;
+        link.download = '';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+      status.textContent = urls.length > 1 ? '已请求逐张下载；如浏览器询问，请允许多文件下载' : '已开始下载文件';
+    }
+
+    async function writeMediaZip(urls, sink, report) {
+      const entries = [], used = new Set(), encoder = new TextEncoder();
+      let offset = 0;
+      async function emit(bytes) {
+        if (offset + bytes.byteLength > 0xffffffff) throw new Error('文件太多，请分批下载');
+        await sink.write(bytes);
+        offset += bytes.byteLength;
+      }
+      for (let i = 0; i < urls.length; i++) {
+        report(i + 1, urls.length);
+        const source = new URL(urls[i]);
+        const target = existingDownloadUrl(source);
+        let base = source.pathname.split('/').pop() || 'image';
+        try { base = decodeURIComponent(base); } catch (_) {}
+        base = base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-100);
+        if (!base || base === '.' || base === '..') base = 'image';
+        let unique = base, dup = 1;
+        while (used.has(unique.toLowerCase())) unique = (++dup) + '-' + base;
+        used.add(unique.toLowerCase());
+
+        const response = await fetch(target.href, { cache: 'no-store' });
+        if (!response.ok || !response.body) throw new Error('第 ' + (i + 1) + ' 个文件下载失败，请重试');
+        const reader = response.body.getReader();
+        const name = encoder.encode(unique);
+        const entry = { name, offset, size: 0, crc: 0 };
+        let crc = 0xffffffff;
+        try {
+          const local = zipHeader(30);
+          local.u32(0, 0x04034b50); local.u16(4, 20); local.u16(6, 0x0808);
+          local.u16(12, 0x0021); local.u16(26, name.length);
+          await emit(local.bytes); await emit(name);
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            for (const byte of value) crc = zipCrcTable[(crc ^ byte) & 255] ^ (crc >>> 8);
+            entry.size += value.byteLength;
+            await emit(value);
+          }
+          entry.crc = (crc ^ 0xffffffff) >>> 0;
+        } catch (error) {
+          await reader.cancel().catch(() => {});
+          throw error;
+        } finally {
+          reader.releaseLock();
+        }
+
+        const descriptor = zipHeader(16);
+        descriptor.u32(0, 0x08074b50); descriptor.u32(4, entry.crc);
+        descriptor.u32(8, entry.size); descriptor.u32(12, entry.size);
+        await emit(descriptor.bytes);
+        entries.push(entry);
+      }
+      const centralOffset = offset;
+      for (const entry of entries) {
+        const central = zipHeader(46);
+        central.u32(0, 0x02014b50); central.u16(4, 20); central.u16(6, 20); central.u16(8, 0x0808);
+        central.u16(14, 0x0021); central.u32(16, entry.crc);
+        central.u32(20, entry.size); central.u32(24, entry.size); central.u16(28, entry.name.length);
+        central.u32(42, entry.offset);
+        await emit(central.bytes); await emit(entry.name);
+      }
+      const end = zipHeader(22);
+      end.u32(0, 0x06054b50); end.u16(8, entries.length); end.u16(10, entries.length);
+      end.u32(12, offset - centralOffset); end.u32(16, centralOffset);
+      await emit(end.bytes);
+    }
+
+    async function downloadSelected() {
+      if (zipInProgress || !selectedKeys.size) return;
+      const urls = Array.from(selectedKeys);
+      const status = document.getElementById('zip-status');
+      if (document.getElementById('download-mode').value === 'individual') {
+        downloadSelectedIndividually(urls, status);
+        return;
+      }
+      const name = 'tuchuang-' + new Date().toISOString().slice(0, 10) + '.zip';
+      let writer;
+      zipInProgress = true;
+      status.textContent = '正在准备下载…';
+      updateDeleteButton();
+      try {
+        if (typeof window.showSaveFilePicker === 'function') {
+          try {
+            const handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'ZIP 文件', accept: { 'application/zip': ['.zip'] } }] });
+            writer = await handle.createWritable();
+          } catch (error) {
+            if (error.name === 'AbortError') { status.textContent = '已取消下载'; return; }
+            if (error.name !== 'SecurityError' && error.name !== 'NotSupportedError') throw error;
+          }
+        }
+        const chunks = [];
+        let buffered = 0;
+        const sink = writer || { write(bytes) {
+          buffered += bytes.byteLength;
+          if (buffered > 128 * 1024 * 1024) throw new Error('本次超过 128 MB，请分批下载');
+          chunks.push(bytes);
+        } };
+        await writeMediaZip(urls, sink, (n, total) => { status.textContent = '正在打包 ' + n + ' / ' + total; });
+        if (writer) {
+          await writer.close();
+          status.textContent = 'ZIP 已保存';
+        } else {
+          const link = document.createElement('a');
+          const objectUrl = URL.createObjectURL(new Blob(chunks, { type: 'application/zip' }));
+          link.href = objectUrl;
+          link.download = name;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+          status.textContent = '已开始下载 ZIP';
+        }
+      } catch (error) {
+        if (writer) await writer.abort().catch(() => {});
+        status.textContent = error.message || '打包未完成，请重试';
+      } finally {
+        zipInProgress = false;
+        updateDeleteButton();
+      }
     }
 
     document.addEventListener('DOMContentLoaded', () => {
@@ -1682,6 +1827,7 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
       }, options);
 
       mediaContainers.forEach(container => mediaObserver.observe(container));
+      updateDeleteButton();
     });
   </script>
   </head>
@@ -1691,6 +1837,15 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
       <div class="header-left">
         <span>媒体文件 ${totalCount.count} 个</span>
         <span>已选中: <span id="selected-count">0</span>个</span>
+      </div>
+      <div class="batch-download-bar">
+        <button id="select-all-button" type="button" class="copy-button" onclick="selectAllImages()">全选本页</button>
+        <select id="download-mode" aria-label="下载方式">
+          <option value="zip">ZIP 打包</option>
+          <option value="individual">逐张下载</option>
+        </select>
+        <button id="download-selected-button" type="button" class="copy-button" onclick="downloadSelected()" disabled>下载所选</button>
+        <span id="zip-status" role="status" aria-live="polite"></span>
       </div>
       <div class="header-right hidden">
         <div class="dropdown">
@@ -1709,7 +1864,7 @@ async function generateAdminPage(DATABASE, page = 1, folder = null, origin = '')
           </select>
           <button type="button" onclick="moveSelected(this)">移动</button>
         </div>
-        <button id="select-all-button" class="delete-button" onclick="selectAllImages()">全选</button>
+
         <button id="delete-button" class="delete-button" onclick="deleteSelectedImages()">删除</button>
       </div>
     </div>
